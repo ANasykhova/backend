@@ -12,6 +12,10 @@ class ModerationService:
         Подтвержденный продавец публикует без нарушений,
         неподтвержденный - только при наличии изображений
         """
-        is_approved = ad.is_verified_seller or ad.images_qty > 0
+        is_approved = self.evaluate(ad)
         self._repository.save_result(ad.item_id, is_approved)
         return is_approved
+
+    @staticmethod
+    def evaluate(ad: AdvertisementRequest) -> bool:
+        return ad.is_verified_seller or ad.images_qty > 0

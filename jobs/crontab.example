@@ -1,0 +1,2 @@
+*/5 * * * * cd /opt/backend && /opt/backend/.venv/bin/python -m jobs.moderation_monitor >> /opt/backend/logs/cron.log 2>&1
+0 3 * * * cd /opt/backend && /opt/backend/.venv/bin/python -m jobs.outbox_cleanup >> /opt/backend/logs/cron.log 2>&1

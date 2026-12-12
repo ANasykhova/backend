@@ -2,13 +2,14 @@ import logging
 from typing import Annotated
 
 from asyncpg import Pool
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BeforeValidator
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 
 from db.pool import get_database_pool
 from models.advertisement import AdvertisementRequest
+from models.moderation import UrlId
 from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation import moderation_repository
+from services.audit import write_prediction
 from services.moderation import ModerationService
 
 logger = logging.getLogger(__name__)
@@ -18,12 +19,6 @@ router = APIRouter()
 
 def get_moderation_service() -> ModerationService:
     return ModerationService(moderation_repository)
-
-
-def validate_item_id(value: object) -> int:
-    if isinstance(value, str) and value.isascii() and value.isdecimal():
-        return int(value)
-    raise ValueError("item_id must be a positive integer")
 
 
 def run_prediction(ad: AdvertisementRequest, service: ModerationService) -> bool:
@@ -47,9 +42,12 @@ def run_prediction(ad: AdvertisementRequest, service: ModerationService) -> bool
 )
 async def predict(
     ad: AdvertisementRequest,
+    background_tasks: BackgroundTasks,
     service: ModerationService = Depends(get_moderation_service),
 ) -> bool:
-    return run_prediction(ad, service)
+    result = run_prediction(ad, service)
+    background_tasks.add_task(write_prediction, ad.item_id, result, "/predict")
+    return result
 
 
 @router.post(
@@ -62,9 +60,8 @@ async def predict(
     },
 )
 async def simple_predict(
-    item_id: Annotated[
-        int, Query(gt=0, le=2_147_483_647), BeforeValidator(validate_item_id)
-    ],
+    item_id: Annotated[UrlId, Query()],
+    background_tasks: BackgroundTasks,
     pool: Annotated[Pool, Depends(get_database_pool)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
@@ -84,4 +81,6 @@ async def simple_predict(
             detail="Advertisement not found",
         )
 
-    return run_prediction(ad, service)
+    result = run_prediction(ad, service)
+    background_tasks.add_task(write_prediction, item_id, result, "/simple_predict")
+    return result

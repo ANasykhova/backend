@@ -4,3 +4,4 @@ asyncpg>=0.30
 psycopg2-binary>=2.9
 yandex-pgmigrate>=1.0
 pytest-asyncio>=0.26
+aiokafka>=0.12

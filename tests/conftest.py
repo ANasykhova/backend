@@ -7,8 +7,11 @@ from httpx import ASGITransport, AsyncClient
 
 from db.pool import DEFAULT_DATABASE_URL
 from main import app
+from models.moderation import ModerationEvent
 from repositories.advertisements import AdvertisementsRepository
+from repositories.moderation_tasks import ModerationTasksRepository
 from repositories.users import UsersRepository
+from services import audit
 
 
 @pytest.fixture
@@ -35,7 +38,7 @@ def payload():
 async def database_client(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", os.getenv("TEST_DATABASE_URL", DEFAULT_DATABASE_URL))
     async with app.router.lifespan_context(app):
-        transport = ASGITransport(app=app)
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as test_client:
             yield test_client
 
@@ -78,3 +81,41 @@ async def stored_advertisement(request, connection, payload, seller_data):
         async with connection.transaction():
             await connection.execute("DELETE FROM advertisements WHERE id = $1", item_id)
             await connection.execute("DELETE FROM users WHERE id = $1", seller_id)
+
+
+@pytest_asyncio.fixture
+async def task_factory(connection, stored_advertisement):
+    item_id = stored_advertisement["item_id"]
+    repository = ModerationTasksRepository(connection)
+
+    async def create():
+        task_id = await repository.enqueue(item_id)
+        payload = await connection.fetchval(
+            "SELECT payload FROM outbox WHERE key = $1 ORDER BY id DESC LIMIT 1",
+            str(item_id),
+        )
+        event = ModerationEvent.model_validate_json(payload)
+        assert event.task_id == task_id
+        return event
+
+    yield create
+
+    async with connection.transaction():
+        await connection.execute(
+            "DELETE FROM processed_events WHERE event_id IN (SELECT event_id FROM outbox WHERE key = $1)",
+            str(item_id),
+        )
+        await connection.execute(
+            """
+            DELETE FROM moderation_results
+            WHERE item_id = $1
+               OR id IN (SELECT (payload->>'task_id')::integer FROM outbox WHERE key = $2)
+            """,
+            item_id, str(item_id),
+        )
+        await connection.execute("DELETE FROM outbox WHERE key = $1", str(item_id))
+
+
+@pytest.fixture(autouse=True)
+def audit_log_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "AUDIT_PATH", tmp_path / "predictions.jsonl")

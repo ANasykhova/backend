@@ -1,0 +1,244 @@
+import asyncio
+import base64
+import json
+import logging
+import os
+import random
+from asyncio import sleep
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import NAMESPACE_URL, uuid5
+
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord
+from aiokafka.errors import KafkaError
+from asyncpg import InterfaceError, Pool, PostgresError
+from pydantic import TypeAdapter, ValidationError
+
+from db.pool import create_database_pool
+from jobs.runtime import shutdown_event, wait_or_stop
+from messaging import DLQ_TOPIC, REQUESTS_TOPIC, WORKER_GROUP, bootstrap_servers, create_producer
+from models.moderation import ModerationEvent, PositiveId
+from repositories.advertisements import AdvertisementsRepository
+from repositories.moderation_tasks import ModerationTasksRepository
+from services.moderation import ModerationService
+
+logger = logging.getLogger(__name__)
+MAX_ATTEMPTS = 3
+BACKOFF_BASE = 0.5
+BACKOFF_MAX = 8.0
+BACKOFF_JITTER = 0.25
+STORAGE_ERRORS = (PostgresError, InterfaceError, OSError, TimeoutError)
+id_adapter = TypeAdapter(PositiveId)
+
+
+class TemporaryModerationError(Exception):
+    pass
+
+
+class PermanentModerationError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ModerationFailure:
+    error: TemporaryModerationError | PermanentModerationError
+    attempts: int
+
+
+def backoff_delay(attempt: int) -> float:
+    return min(BACKOFF_BASE * 2 ** attempt, BACKOFF_MAX) + random.uniform(0, BACKOFF_JITTER)
+
+
+async def process_event(pool: Pool, event: ModerationEvent) -> None:
+    try:
+        async with pool.acquire(timeout=5) as connection, connection.transaction():
+            tasks = ModerationTasksRepository(connection)
+            if not await tasks.claim_event(event.event_id):
+                logger.info("Skipping duplicate event %s", event.event_id)
+                return
+
+            task = await tasks.lock_task(event.task_id)
+            if task is None:
+                raise PermanentModerationError("Moderation task not found")
+            if task["status"] != "pending":
+                logger.info("Skipping finished task %s", event.task_id)
+                return
+            if task["item_id"] is None:
+                raise PermanentModerationError("Advertisement not found")
+            if task["item_id"] != event.item_id:
+                raise PermanentModerationError("Event item_id does not match moderation task")
+
+            advertisement = await AdvertisementsRepository(connection).get_for_prediction(
+                event.item_id
+            )
+            if advertisement is None:
+                raise PermanentModerationError("Advertisement not found")
+
+            try:
+                approved = await asyncio.to_thread(ModerationService.evaluate, advertisement)
+            except TimeoutError as exc:
+                raise TemporaryModerationError("Prediction timed out") from exc
+            except (TemporaryModerationError, PermanentModerationError):
+                raise
+            except Exception as exc:
+                logger.exception("Prediction failed for task_id=%s", event.task_id)
+                raise PermanentModerationError("Prediction failed") from exc
+
+            await tasks.complete(event.task_id, is_violation=not approved)
+    except STORAGE_ERRORS as exc:
+        raise TemporaryModerationError("Moderation database operation failed") from exc
+
+
+async def handle_with_retry(pool: Pool, event: ModerationEvent) -> ModerationFailure | None:
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            await process_event(pool, event)
+            return None
+        except PermanentModerationError as exc:
+            return ModerationFailure(exc, attempt)
+        except TemporaryModerationError as exc:
+            if attempt == MAX_ATTEMPTS:
+                return ModerationFailure(exc, attempt)
+            logger.warning("Retrying task %s after attempt %s: %s", event.task_id, attempt, exc)
+            await sleep(backoff_delay(attempt - 1))
+
+
+def recover_id(message: bytes | None, field: str) -> int | None:
+    try:
+        data = json.loads(message or b"null")
+        return id_adapter.validate_python(data.get(field)) if isinstance(data, dict) else None
+    except (ValueError, UnicodeError):
+        return None
+
+
+def dlq_body(record: ConsumerRecord, failure: ModerationFailure) -> bytes:
+    encoding = "utf-8"
+    source = None
+    if record.value is not None:
+        try:
+            source = record.value.decode()
+        except UnicodeDecodeError:
+            source = base64.b64encode(record.value).decode("ascii")
+            encoding = "base64"
+
+    return json.dumps(
+        {
+            "original_message": source,
+            "original_encoding": encoding,
+            "error_type": type(failure.error).__name__,
+            "error_message": str(failure.error),
+            "attempts": failure.attempts,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "topic": record.topic,
+            "partition": record.partition,
+            "offset": record.offset,
+        },
+        ensure_ascii=False,
+    ).encode()
+
+
+async def publish_failure(
+    pool: Pool,
+    producer: AIOKafkaProducer,
+    record: ConsumerRecord,
+    event: ModerationEvent | None,
+    failure: ModerationFailure,
+) -> None:
+    if event is None:
+        event_id = uuid5(NAMESPACE_URL, f"kafka:{record.topic}:{record.partition}:{record.offset}")
+        task_id = recover_id(record.value, "task_id")
+        item_id = recover_id(record.value, "item_id")
+    else:
+        event_id, task_id, item_id = event.event_id, event.task_id, event.item_id
+
+    async with pool.acquire(timeout=5) as connection, connection.transaction():
+        tasks = ModerationTasksRepository(connection)
+        if not await tasks.claim_event(event_id):
+            logger.info("Skipping duplicate failed event %s", event_id)
+            return
+        if task_id is not None:
+            await tasks.fail(task_id, str(failure.error), item_id=item_id)
+        await producer.send_and_wait(
+            DLQ_TOPIC, key=record.key, value=dlq_body(record, failure)
+        )
+    logger.warning("Sent task %s to DLQ after %s attempts", task_id, failure.attempts)
+
+
+async def handle_record(
+    pool: Pool, producer: AIOKafkaProducer, record: ConsumerRecord, stop: asyncio.Event
+) -> bool:
+    try:
+        event = ModerationEvent.model_validate_json(record.value or b"")
+    except ValidationError:
+        event = None
+        failure = ModerationFailure(PermanentModerationError("Invalid moderation event"), 1)
+    else:
+        failure = await handle_with_retry(pool, event)
+
+    if failure is None:
+        return True
+
+    while True:
+        try:
+            await publish_failure(pool, producer, record, event, failure)
+            return True
+        except (KafkaError, *STORAGE_ERRORS) as exc:
+            logger.warning("Could not finalize failed message at offset %s: %s", record.offset, exc)
+            if stop.is_set():
+                return False
+            await wait_or_stop(stop, 1)
+
+
+async def consume(
+    pool: Pool,
+    consumer: AIOKafkaConsumer,
+    producer: AIOKafkaProducer,
+    stop: asyncio.Event,
+) -> None:
+    while not stop.is_set():
+        batches = await consumer.getmany(timeout_ms=500, max_records=1)
+        if stop.is_set():
+            break
+        for partition, records in batches.items():
+            for record in records:
+                if not await handle_record(pool, producer, record, stop):
+                    return
+                await consumer.commit({partition: record.offset + 1})
+
+
+async def run_worker(pool: Pool, stop: asyncio.Event) -> None:
+    consumer = AIOKafkaConsumer(
+        REQUESTS_TOPIC,
+        bootstrap_servers=bootstrap_servers(),
+        client_id=os.getenv("KAFKA_CLIENT_ID", WORKER_GROUP),
+        group_id=WORKER_GROUP,
+        auto_offset_reset="earliest",
+        enable_auto_commit=False,
+        max_poll_interval_ms=300_000,
+    )
+    producer = create_producer()
+    try:
+        await producer.start()
+        await consumer.start()
+        await consume(pool, consumer, producer, stop)
+    finally:
+        try:
+            await consumer.stop()
+        finally:
+            await producer.stop()
+
+
+async def main() -> None:
+    stop = shutdown_event()
+    async with create_database_pool() as pool:
+        try:
+            await run_worker(pool, stop)
+        except KafkaError:
+            if not stop.is_set():
+                raise
+            logger.warning("Kafka unavailable during shutdown; uncommitted messages can be replayed")
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
