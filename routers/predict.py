@@ -4,13 +4,14 @@ from typing import Annotated
 from asyncpg import Pool
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 
-from db.pool import get_database_pool
+from db.pool import get_database_pool, get_prediction_cache
+from db.prediction_cache import PredictionCache
 from models.advertisement import AdvertisementRequest
 from models.moderation import UrlId
 from repositories.advertisements import AdvertisementsRepository
-from repositories.moderation import moderation_repository
+from repositories.moderation import PredictionResultsRepository
 from services.audit import write_prediction
-from services.moderation import ModerationService
+from services.moderation import ModerationService, prediction_delay
 
 logger = logging.getLogger(__name__)
 
@@ -18,11 +19,12 @@ router = APIRouter()
 
 
 def get_moderation_service() -> ModerationService:
-    return ModerationService(moderation_repository)
+    return ModerationService()
 
 
-def run_prediction(ad: AdvertisementRequest, service: ModerationService) -> bool:
+async def run_prediction(ad: AdvertisementRequest, service: ModerationService) -> bool:
     try:
+        await prediction_delay()
         return service.predict(ad)
     except Exception as exc:
         logger.exception("Prediction failed for item_id=%s", ad.item_id)
@@ -45,7 +47,7 @@ async def predict(
     background_tasks: BackgroundTasks,
     service: ModerationService = Depends(get_moderation_service),
 ) -> bool:
-    result = run_prediction(ad, service)
+    result = await run_prediction(ad, service)
     background_tasks.add_task(write_prediction, ad.item_id, result, "/predict")
     return result
 
@@ -63,24 +65,33 @@ async def simple_predict(
     item_id: Annotated[UrlId, Query()],
     background_tasks: BackgroundTasks,
     pool: Annotated[Pool, Depends(get_database_pool)],
+    cache: Annotated[PredictionCache, Depends(get_prediction_cache)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
+    results = PredictionResultsRepository(pool, cache)
     try:
-        async with pool.acquire(timeout=5) as connection:
-            ad = await AdvertisementsRepository(connection).get_for_prediction(item_id)
+        result = await results.get_simple(item_id)
+        if result is None:
+            async with pool.acquire(timeout=5) as connection:
+                ad = await AdvertisementsRepository(connection).get_for_prediction(item_id)
+            if ad is not None:
+                predicted = await run_prediction(ad, service)
+                if await results.save_simple(item_id, predicted):
+                    result = await results.get_simple(item_id)
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.exception("Could not load advertisement for item_id=%s", item_id)
+        logger.exception("Could not load or save prediction for item_id=%s", item_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Prediction failed",
         ) from exc
 
-    if ad is None:
+    if result is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Advertisement not found",
         )
 
-    result = run_prediction(ad, service)
     background_tasks.add_task(write_prediction, item_id, result, "/simple_predict")
     return result

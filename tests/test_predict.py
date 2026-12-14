@@ -3,7 +3,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from main import app
-from repositories.moderation import ModerationRepository
 from routers.predict import get_moderation_service
 from services.moderation import ModerationService
 
@@ -134,25 +133,10 @@ def test_service_error(client, payload, exception):
     service.predict.assert_called_once()
 
 
-# Ошибка на уровне репозитория тоже превращается в 500
-def test_repository_error(client, payload):
-    repository = MagicMock(spec=ModerationRepository)
-    repository.save_result.side_effect = ConnectionError("db is down")
-    app.dependency_overrides[get_moderation_service] = lambda: ModerationService(repository)
 
-    response = client.post("/predict", json=payload)
+@pytest.mark.parametrize("item_id", [None, "0", "-1", "1.0", "abc", "2147483648"])
+def test_close_invalid_item_id(client, item_id):
+    params = {} if item_id is None else {"item_id": item_id}
+    response = client.post("/close", params=params)
 
-    assert response.status_code == 500
-
-
-# Сервис сохраняет результат в репозиторий
-@pytest.mark.parametrize("is_verified_seller, images_qty, answer", [(True, 0, True), (False, 0, False)])
-def test_result_saved(client, payload, is_verified_seller, images_qty, answer):
-    repository = ModerationRepository()
-    app.dependency_overrides[get_moderation_service] = lambda: ModerationService(repository)
-    payload["is_verified_seller"] = is_verified_seller
-    payload["images_qty"] = images_qty
-
-    client.post("/predict", json=payload)
-
-    assert repository.get_result(payload["item_id"]) is answer
+    assert response.status_code == 400

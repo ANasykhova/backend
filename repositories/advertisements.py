@@ -36,7 +36,7 @@ class AdvertisementsRepository:
                    a.name, a.description, a.category, a.images_qty
             FROM advertisements AS a
             JOIN users AS u ON u.id = a.seller_id
-            WHERE a.id = $1
+            WHERE a.id = $1 AND NOT a.is_closed
             """,
             item_id,
         )

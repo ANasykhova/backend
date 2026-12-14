@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import FastAPI, Request
 
+from db.prediction_cache import PredictionCache
+
 DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@localhost:5435/hw"
 
 
@@ -14,16 +16,25 @@ def database_url() -> str:
 
 def create_database_pool() -> asyncpg.Pool:
     return asyncpg.create_pool(
-        database_url(), min_size=0, timeout=5, command_timeout=5,
+        database_url(), min_size=0, timeout=5, command_timeout=10,
     )
 
 
 @asynccontextmanager
 async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
-    async with create_database_pool() as pool:
-        app.state.database_pool = pool
-        yield
+    cache = PredictionCache.from_env()
+    try:
+        async with create_database_pool() as pool:
+            app.state.database_pool = pool
+            app.state.prediction_cache = cache
+            yield
+    finally:
+        await cache.close()
 
 
 def get_database_pool(request: Request) -> asyncpg.Pool:
     return request.app.state.database_pool
+
+
+def get_prediction_cache(request: Request) -> PredictionCache:
+    return request.app.state.prediction_cache

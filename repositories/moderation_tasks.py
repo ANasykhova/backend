@@ -2,8 +2,9 @@ from uuid import UUID, uuid4
 
 from asyncpg import Connection, Record
 
+from db.prediction_cache import PredictionCache
 from messaging import REQUESTS_TOPIC
-from models.moderation import ModerationEvent, ModerationResult
+from models.moderation import ModerationEvent
 
 
 class ModerationTasksRepository:
@@ -13,7 +14,7 @@ class ModerationTasksRepository:
     async def enqueue(self, item_id: int) -> int | None:
         async with self.connection.transaction():
             advertisement = await self.connection.fetchval(
-                "SELECT id FROM advertisements WHERE id = $1 FOR NO KEY UPDATE",
+                "SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR NO KEY UPDATE",
                 item_id,
             )
             if advertisement is None:
@@ -40,16 +41,6 @@ class ModerationTasksRepository:
             event.model_dump_json(), event.created_at,
         )
 
-    async def get_result(self, task_id: int) -> ModerationResult | None:
-        task = await self.connection.fetchrow(
-            """
-            SELECT id AS task_id, status, is_violation, error_message
-            FROM moderation_results WHERE id = $1
-            """,
-            task_id,
-        )
-        return ModerationResult.model_validate(dict(task)) if task else None
-
     async def claim_event(self, event_id: UUID) -> bool:
         claimed = await self.connection.fetchval(
             """
@@ -66,23 +57,33 @@ class ModerationTasksRepository:
             task_id,
         )
 
-    async def complete(self, task_id: int, is_violation: bool) -> None:
-        await self.connection.execute(
-            """
-            UPDATE moderation_results
-            SET status = 'completed', is_violation = $2, processed_at = now()
-            WHERE id = $1
-            """,
-            task_id, is_violation,
-        )
+    async def complete(self, task_id: int, is_violation: bool, cache: PredictionCache) -> None:
+        async with self.connection.transaction():
+            updated = await self.connection.fetchval(
+                """
+                UPDATE moderation_results
+                SET status = 'completed', is_violation = $2, processed_at = now()
+                WHERE id = $1 AND status = 'pending'
+                RETURNING id
+                """,
+                task_id, is_violation,
+            )
+            if updated is not None:
+                await cache.delete_task(task_id)
 
-    async def fail(self, task_id: int, error_message: str, *, item_id: int | None) -> None:
-        await self.connection.execute(
-            """
-            UPDATE moderation_results
-            SET status = 'failed', error_message = $2, processed_at = now()
-            WHERE id = $1 AND status = 'pending'
-              AND ($3::integer IS NULL OR item_id IS NULL OR item_id = $3)
-            """,
-            task_id, error_message, item_id,
-        )
+    async def fail(
+        self, task_id: int, error_message: str, *, item_id: int | None, cache: PredictionCache
+    ) -> None:
+        async with self.connection.transaction():
+            updated = await self.connection.fetchval(
+                """
+                UPDATE moderation_results
+                SET status = 'failed', error_message = $2, processed_at = now()
+                WHERE id = $1 AND status = 'pending'
+                  AND ($3::integer IS NULL OR item_id IS NULL OR item_id = $3)
+                RETURNING id
+                """,
+                task_id, error_message, item_id,
+            )
+            if updated is not None:
+                await cache.delete_task(task_id)

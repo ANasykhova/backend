@@ -6,6 +6,7 @@ from asyncpg import ForeignKeyViolationError
 from repositories.advertisements import AdvertisementsRepository
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stored_advertisement, expected",
@@ -21,6 +22,7 @@ async def test_simple_predict(database_client, stored_advertisement, expected):
     assert response.json() is expected
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_advertisement_not_found(database_client, connection, stored_advertisement):
     item_id = stored_advertisement["item_id"]
@@ -44,6 +46,7 @@ def test_invalid_item_id(client, item_id):
     assert response.json()["detail"][0]["loc"] == ["query", "item_id"]
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_database_error(database_client, stored_advertisement, monkeypatch):
     load_advertisement = AsyncMock(side_effect=ConnectionError("db is down"))
@@ -59,6 +62,7 @@ async def test_database_error(database_client, stored_advertisement, monkeypatch
     load_advertisement.assert_awaited_once_with(item_id)
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_repositories_create_user_and_advertisement(
     connection, seller_data, stored_advertisement

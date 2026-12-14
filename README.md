@@ -7,7 +7,7 @@
 ```bash
 pip install -r requirements.txt
 docker compose up -d --wait
-./docker/redpanda/create_topics.sh
+sh docker/redpanda/create_topics.sh
 pgmigrate -d db -t latest migrate
 ```
 
@@ -21,20 +21,28 @@ python -m jobs.outbox_relay
 python -m jobs.moderation_worker
 ```
 
-По умолчанию PostgreSQL доступна на `localhost:5435` (база `hw`), Kafka — на `localhost:9092`. Их адреса можно переопределить переменными `DATABASE_URL` и `KAFKA_BOOTSTRAP_SERVERS`. Настройки мигратора хранятся в `db/migrations.yml`.
+По умолчанию используются PostgreSQL на `localhost:5435` (база `hw`), Kafka на `localhost:9092` и Redis на `localhost:6379`. Адреса задаются через `DATABASE_URL`, `KAFKA_BOOTSTRAP_SERVERS` и `REDIS_URL`. При общем Redis для нескольких окружений задайте каждому свой `REDIS_CACHE_PREFIX`. Настройки мигратора хранятся в `db/migrations.yml`.
 
 [Документация API](http://127.0.0.1:8000/docs) · [Redpanda Console](http://localhost:8080/groups)
 
 ## API
 
-- `POST /predict` принимает параметры объявления в JSON.
-- `POST /simple_predict?item_id=1` читает данные объявления и продавца одним запросом.
+- `POST /predict` вычисляет предсказание по параметрам из JSON. Этот вызов сохраняет только аудит.
+- `POST /simple_predict?item_id=1` возвращает сохранённое предсказание или вычисляет его по данным объявления из PostgreSQL.
 - `POST /async_predict` принимает `{"item_id":1}` и возвращает `202` с `{"task_id":1,"status":"pending"}`. Задача и событие сохраняются в одной транзакции PostgreSQL. Relay опубликует событие, когда Kafka будет доступна.
 - `GET /moderation_result/1` возвращает `task_id`, `status` (`pending`, `completed` или `failed`), `is_violation` и `error_message`.
 
 У синхронных ручек `true` означает, что объявление прошло модерацию. У асинхронного результата `is_violation: true` означает, что найдено нарушение. Подтверждённый продавец проходит модерацию всегда. Для неподтверждённого продавца требуется хотя бы одно изображение.
 
-Некорректные данные дают `400`. Отсутствующее объявление при постановке задачи или вызове `/simple_predict`, как и отсутствующая задача при проверке статуса, дают `404`.
+- `POST /close?item_id=1` закрывает объявление и удаляет сохранённые результаты и задачи по нему. Повторный вызов для закрытого объявления тоже возвращает `204`.
+
+Некорректные данные дают `400`. Отсутствующее объявление, запрос предсказания для закрытого объявления и запрос удалённой задачи дают `404`.
+
+## Кэширование
+
+Запросы к `/simple_predict` и `/moderation_result/{task_id}` сначала проверяют Redis. При попадании в кэш PostgreSQL пропускается. При промахе сохранённый результат читается из PostgreSQL и записывается в Redis на пять минут. Новое вычисление занимает от 100 мс до 6 с, включая имитацию задержки модели. Повторный запрос использует готовый результат.
+
+Переход задачи из `pending` в конечный статус сбрасывает её ключ. Закрытие объявления удаляет его предсказание и ключи связанных задач. Блокировки строк удерживаются до окончания инвалидации, поэтому параллельный промах не восстановит старое значение после изменения. Если Redis недоступен, чтение переходит на PostgreSQL. Изменение, требующее инвалидации, откатывается при ошибке Redis. В этом случае `/close` возвращает `503`.
 
 ## Доставка и три воркера
 
@@ -66,11 +74,12 @@ KAFKA_CLIENT_ID=moderation-worker-1 python -m jobs.moderation_worker
 
 ## Тесты
 
-Интеграционным тестам нужна отдельная PostgreSQL с применёнными миграциями. Kafka в наборе тестов заменена моками.
+Юнит-тесты запускаются без инфраструктуры. Интеграционные тесты используют отдельную PostgreSQL с применёнными миграциями и реальный Redis. Каждый тест использует собственный префикс Redis. Kafka заменена моками.
 
 ```bash
-docker compose up -d --wait postgres
+docker compose up -d --wait postgres redis
 docker compose exec -T postgres createdb -U postgres hw_test
 pgmigrate -d db -c 'dbname=hw_test user=postgres host=localhost port=5435 password=postgres' -t latest migrate
-TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5435/hw_test pytest
+pytest -m "not integration"
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5435/hw_test pytest -m integration
 ```

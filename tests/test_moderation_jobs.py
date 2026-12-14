@@ -1,7 +1,7 @@
 import asyncio
 import fcntl
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -15,6 +15,8 @@ from jobs.outbox_cleanup import CLEANUP_LOCK, cleanup
 from jobs.outbox_relay import publish_batch
 from main import app
 from messaging import DLQ_TOPIC, REQUESTS_TOPIC
+from models.moderation import ModerationEvent
+from repositories.moderation import PredictionResultsRepository
 from repositories.moderation_tasks import ModerationTasksRepository
 from services.moderation import ModerationService
 
@@ -50,6 +52,7 @@ def kafka_record():
     return make
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_relay_sends_only_unpublished(pool, connection, task_factory, producer):
     event = await task_factory()
@@ -64,6 +67,7 @@ async def test_relay_sends_only_unpublished(pool, connection, task_factory, prod
     assert await connection.fetchval("SELECT published_at FROM outbox WHERE event_id = $1", event.event_id)
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_relay_kafka_error_leaves_event_unpublished(pool, connection, task_factory, producer):
     event = await task_factory()
@@ -75,6 +79,7 @@ async def test_relay_kafka_error_leaves_event_unpublished(pool, connection, task
     ) is None
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_relay_concurrency_keeps_order_per_key(pool, task_factory, producer):
     first = await task_factory()
@@ -100,23 +105,25 @@ async def test_relay_concurrency_keeps_order_per_key(pool, task_factory, produce
     assert sent == [first.task_id, second.task_id]
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_worker_deduplicates_before_prediction(
-    pool, connection, task_factory, producer, kafka_record, monkeypatch
+    pool, connection, task_factory, producer, kafka_record, monkeypatch, cache
 ):
     evaluate = Mock(return_value=False)
     monkeypatch.setattr(ModerationService, "evaluate", evaluate)
     event = await task_factory()
     record = kafka_record(event)
     stop = asyncio.Event()
-    assert await moderation_worker.handle_record(pool, producer, record, stop)
-    assert await moderation_worker.handle_record(pool, producer, record, stop)
+    assert await moderation_worker.handle_record(pool, producer, record, stop, cache)
+    assert await moderation_worker.handle_record(pool, producer, record, stop, cache)
     evaluate.assert_called_once()
     producer.send_and_wait.assert_not_awaited()
-    result = await ModerationTasksRepository(connection).get_result(event.task_id)
+    result = await PredictionResultsRepository(pool, cache).get_task(event.task_id)
     assert result.status == "completed" and result.is_violation is True
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcomes,status,attempts",
@@ -127,17 +134,17 @@ async def test_worker_deduplicates_before_prediction(
     ],
 )
 async def test_worker_retry_and_dlq(
-    pool, connection, task_factory, producer, kafka_record, monkeypatch, backoff_sleep,
+    pool, connection, task_factory, producer, kafka_record, monkeypatch, cache, backoff_sleep,
     outcomes, status, attempts,
 ):
     evaluate = Mock(side_effect=outcomes)
     monkeypatch.setattr(ModerationService, "evaluate", evaluate)
     event = await task_factory()
     record = kafka_record(event)
-    assert await moderation_worker.handle_record(pool, producer, record, asyncio.Event())
+    assert await moderation_worker.handle_record(pool, producer, record, asyncio.Event(), cache)
     assert evaluate.call_count == attempts
     assert backoff_sleep.await_count == attempts - 1
-    result = await ModerationTasksRepository(connection).get_result(event.task_id)
+    result = await PredictionResultsRepository(pool, cache).get_task(event.task_id)
     assert result.status == status
     if status == "completed":
         assert result.is_violation is False
@@ -157,10 +164,11 @@ async def test_worker_retry_and_dlq(
         )
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_payload", [False, True])
 async def test_worker_deleted_ad_or_malformed_event(
-    pool, connection, task_factory, producer, kafka_record, backoff_sleep, bad_payload
+    pool, connection, task_factory, producer, kafka_record, cache, backoff_sleep, bad_payload
 ):
     event = await task_factory()
     malformed_id = None
@@ -174,8 +182,8 @@ async def test_worker_deleted_ad_or_malformed_event(
         record = kafka_record(event)
         expected = "Advertisement not found"
     try:
-        assert await moderation_worker.handle_record(pool, producer, record, asyncio.Event())
-        result = await ModerationTasksRepository(connection).get_result(event.task_id)
+        assert await moderation_worker.handle_record(pool, producer, record, asyncio.Event(), cache)
+        result = await PredictionResultsRepository(pool, cache).get_task(event.task_id)
         assert (result.status, result.error_message) == ("failed", expected)
         producer.send_and_wait.assert_awaited_once()
         backoff_sleep.assert_not_awaited()
@@ -195,9 +203,9 @@ def test_backoff_delay(monkeypatch, attempt, base, jitter):
 
 @pytest.mark.asyncio
 async def test_worker_shutdown_commits_current_message_and_closes_clients(
-    monkeypatch, producer, task_factory, kafka_record, pool
+    monkeypatch, producer, kafka_record
 ):
-    event = await task_factory()
+    event = ModerationEvent(event_id=uuid4(), task_id=1, item_id=1, created_at=datetime.now(UTC))
     record = kafka_record(event)
     partition = TopicPartition(record.topic, record.partition)
     stop = asyncio.Event()
@@ -207,7 +215,7 @@ async def test_worker_shutdown_commits_current_message_and_closes_clients(
     monkeypatch.setattr(moderation_worker, "AIOKafkaConsumer", consumer_factory)
     monkeypatch.setattr(moderation_worker, "create_producer", lambda: producer)
 
-    async def process(current_pool, current_producer, current_record, current_stop):
+    async def process(current_pool, current_producer, current_record, current_stop, current_cache):
         assert current_record is record
         consumer.commit.assert_not_awaited()
         current_stop.set()
@@ -215,7 +223,7 @@ async def test_worker_shutdown_commits_current_message_and_closes_clients(
         return True
 
     monkeypatch.setattr(moderation_worker, "handle_record", process)
-    await moderation_worker.run_worker(pool, stop)
+    await moderation_worker.run_worker(Mock(), stop, Mock())
     assert consumer_factory.call_args.kwargs["enable_auto_commit"] is False
     consumer.getmany.assert_awaited_once()
     consumer.commit.assert_awaited_once_with({partition: record.offset + 1})
@@ -223,9 +231,10 @@ async def test_worker_shutdown_commits_current_message_and_closes_clients(
     producer.stop.assert_awaited_once()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_worker_does_not_commit_when_dlq_is_unavailable(
-    pool, connection, task_factory, producer, kafka_record, monkeypatch
+    pool, connection, task_factory, producer, kafka_record, monkeypatch, cache
 ):
     event = await task_factory()
     record = kafka_record(event)
@@ -242,20 +251,21 @@ async def test_worker_does_not_commit_when_dlq_is_unavailable(
         raise KafkaConnectionError("offline")
 
     producer.send_and_wait.side_effect = unavailable
-    await moderation_worker.consume(pool, consumer, producer, stop)
+    await moderation_worker.consume(pool, consumer, producer, stop, cache)
     consumer.commit.assert_not_awaited()
-    task = await ModerationTasksRepository(connection).get_result(event.task_id)
+    task = await PredictionResultsRepository(pool, cache).get_task(event.task_id)
     assert task.status == "pending"
     assert not await connection.fetchval(
         "SELECT 1 FROM processed_events WHERE event_id = $1", event.event_id
     )
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
-async def test_monitor_reports_backlog(connection, task_factory):
+async def test_monitor_reports_backlog(connection, task_factory, cache):
     event = await task_factory()
     failed = await task_factory()
-    await ModerationTasksRepository(connection).fail(failed.task_id, "failure", item_id=event.item_id)
+    await ModerationTasksRepository(connection).fail(failed.task_id, "failure", item_id=event.item_id, cache=cache)
     await connection.execute(
         "UPDATE moderation_results SET created_at = now() - interval '12 minutes' WHERE id = $1",
         event.task_id,
@@ -287,6 +297,7 @@ def test_monitor_unavailable_database_and_lock(monkeypatch, tmp_path):
     assert entry["ok"] is False and entry["error"] == "database unavailable"
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_cleanup_respects_distributed_lock_and_retention(connection, pool, task_factory):
     old = await task_factory()

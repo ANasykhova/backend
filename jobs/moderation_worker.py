@@ -13,21 +13,23 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord
 from aiokafka.errors import KafkaError
 from asyncpg import InterfaceError, Pool, PostgresError
 from pydantic import TypeAdapter, ValidationError
+from redis.exceptions import RedisError
 
 from db.pool import create_database_pool
+from db.prediction_cache import PredictionCache
 from jobs.runtime import shutdown_event, wait_or_stop
 from messaging import DLQ_TOPIC, REQUESTS_TOPIC, WORKER_GROUP, bootstrap_servers, create_producer
 from models.moderation import ModerationEvent, PositiveId
 from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation_tasks import ModerationTasksRepository
-from services.moderation import ModerationService
+from services.moderation import ModerationService, prediction_delay
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
 BACKOFF_MAX = 8.0
 BACKOFF_JITTER = 0.25
-STORAGE_ERRORS = (PostgresError, InterfaceError, OSError, TimeoutError)
+STORAGE_ERRORS = (PostgresError, InterfaceError, OSError, TimeoutError, RedisError)
 id_adapter = TypeAdapter(PositiveId)
 
 
@@ -49,7 +51,7 @@ def backoff_delay(attempt: int) -> float:
     return min(BACKOFF_BASE * 2 ** attempt, BACKOFF_MAX) + random.uniform(0, BACKOFF_JITTER)
 
 
-async def process_event(pool: Pool, event: ModerationEvent) -> None:
+async def process_event(pool: Pool, event: ModerationEvent, cache: PredictionCache) -> None:
     try:
         async with pool.acquire(timeout=5) as connection, connection.transaction():
             tasks = ModerationTasksRepository(connection)
@@ -59,6 +61,11 @@ async def process_event(pool: Pool, event: ModerationEvent) -> None:
 
             task = await tasks.lock_task(event.task_id)
             if task is None:
+                if await connection.fetchval(
+                    "SELECT is_closed FROM advertisements WHERE id = $1", event.item_id
+                ):
+                    logger.info("Skipping event for closed advertisement %s", event.item_id)
+                    return
                 raise PermanentModerationError("Moderation task not found")
             if task["status"] != "pending":
                 logger.info("Skipping finished task %s", event.task_id)
@@ -75,6 +82,7 @@ async def process_event(pool: Pool, event: ModerationEvent) -> None:
                 raise PermanentModerationError("Advertisement not found")
 
             try:
+                await prediction_delay()
                 approved = await asyncio.to_thread(ModerationService.evaluate, advertisement)
             except TimeoutError as exc:
                 raise TemporaryModerationError("Prediction timed out") from exc
@@ -84,15 +92,15 @@ async def process_event(pool: Pool, event: ModerationEvent) -> None:
                 logger.exception("Prediction failed for task_id=%s", event.task_id)
                 raise PermanentModerationError("Prediction failed") from exc
 
-            await tasks.complete(event.task_id, is_violation=not approved)
+            await tasks.complete(event.task_id, is_violation=not approved, cache=cache)
     except STORAGE_ERRORS as exc:
         raise TemporaryModerationError("Moderation database operation failed") from exc
 
 
-async def handle_with_retry(pool: Pool, event: ModerationEvent) -> ModerationFailure | None:
+async def handle_with_retry(pool: Pool, event: ModerationEvent, cache: PredictionCache) -> ModerationFailure | None:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            await process_event(pool, event)
+            await process_event(pool, event, cache)
             return None
         except PermanentModerationError as exc:
             return ModerationFailure(exc, attempt)
@@ -143,6 +151,7 @@ async def publish_failure(
     record: ConsumerRecord,
     event: ModerationEvent | None,
     failure: ModerationFailure,
+    cache: PredictionCache,
 ) -> None:
     if event is None:
         event_id = uuid5(NAMESPACE_URL, f"kafka:{record.topic}:{record.partition}:{record.offset}")
@@ -157,7 +166,7 @@ async def publish_failure(
             logger.info("Skipping duplicate failed event %s", event_id)
             return
         if task_id is not None:
-            await tasks.fail(task_id, str(failure.error), item_id=item_id)
+            await tasks.fail(task_id, str(failure.error), item_id=item_id, cache=cache)
         await producer.send_and_wait(
             DLQ_TOPIC, key=record.key, value=dlq_body(record, failure)
         )
@@ -165,7 +174,8 @@ async def publish_failure(
 
 
 async def handle_record(
-    pool: Pool, producer: AIOKafkaProducer, record: ConsumerRecord, stop: asyncio.Event
+    pool: Pool, producer: AIOKafkaProducer, record: ConsumerRecord, stop: asyncio.Event,
+    cache: PredictionCache,
 ) -> bool:
     try:
         event = ModerationEvent.model_validate_json(record.value or b"")
@@ -173,14 +183,14 @@ async def handle_record(
         event = None
         failure = ModerationFailure(PermanentModerationError("Invalid moderation event"), 1)
     else:
-        failure = await handle_with_retry(pool, event)
+        failure = await handle_with_retry(pool, event, cache)
 
     if failure is None:
         return True
 
     while True:
         try:
-            await publish_failure(pool, producer, record, event, failure)
+            await publish_failure(pool, producer, record, event, failure, cache)
             return True
         except (KafkaError, *STORAGE_ERRORS) as exc:
             logger.warning("Could not finalize failed message at offset %s: %s", record.offset, exc)
@@ -194,6 +204,7 @@ async def consume(
     consumer: AIOKafkaConsumer,
     producer: AIOKafkaProducer,
     stop: asyncio.Event,
+    cache: PredictionCache,
 ) -> None:
     while not stop.is_set():
         batches = await consumer.getmany(timeout_ms=500, max_records=1)
@@ -201,12 +212,12 @@ async def consume(
             break
         for partition, records in batches.items():
             for record in records:
-                if not await handle_record(pool, producer, record, stop):
+                if not await handle_record(pool, producer, record, stop, cache):
                     return
                 await consumer.commit({partition: record.offset + 1})
 
 
-async def run_worker(pool: Pool, stop: asyncio.Event) -> None:
+async def run_worker(pool: Pool, stop: asyncio.Event, cache: PredictionCache) -> None:
     consumer = AIOKafkaConsumer(
         REQUESTS_TOPIC,
         bootstrap_servers=bootstrap_servers(),
@@ -220,7 +231,7 @@ async def run_worker(pool: Pool, stop: asyncio.Event) -> None:
     try:
         await producer.start()
         await consumer.start()
-        await consume(pool, consumer, producer, stop)
+        await consume(pool, consumer, producer, stop, cache)
     finally:
         try:
             await consumer.stop()
@@ -230,13 +241,17 @@ async def run_worker(pool: Pool, stop: asyncio.Event) -> None:
 
 async def main() -> None:
     stop = shutdown_event()
-    async with create_database_pool() as pool:
-        try:
-            await run_worker(pool, stop)
-        except KafkaError:
-            if not stop.is_set():
-                raise
-            logger.warning("Kafka unavailable during shutdown; uncommitted messages can be replayed")
+    cache = PredictionCache.from_env()
+    try:
+        async with create_database_pool() as pool:
+            try:
+                await run_worker(pool, stop, cache)
+            except KafkaError:
+                if not stop.is_set():
+                    raise
+                logger.warning("Kafka unavailable during shutdown; uncommitted messages can be replayed")
+    finally:
+        await cache.close()
 
 
 if __name__ == "__main__":

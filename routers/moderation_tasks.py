@@ -1,14 +1,18 @@
 from typing import Annotated
 
 from asyncpg import Pool
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from redis.exceptions import RedisError
 
-from db.pool import get_database_pool
+from db.pool import get_database_pool, get_prediction_cache
+from db.prediction_cache import PredictionCache
 from models.moderation import AsyncPredictionRequest, ModerationResult, TaskCreated, UrlId
+from repositories.moderation import PredictionResultsRepository
 from repositories.moderation_tasks import ModerationTasksRepository
 
 router = APIRouter()
 DatabasePool = Annotated[Pool, Depends(get_database_pool)]
+Cache = Annotated[PredictionCache, Depends(get_prediction_cache)]
 
 
 @router.post(
@@ -30,11 +34,29 @@ async def async_predict(data: AsyncPredictionRequest, pool: DatabasePool) -> Tas
     responses={404: {"description": "Задача не найдена"}},
 )
 async def moderation_result(
-    task_id: Annotated[UrlId, Path()], pool: DatabasePool
+    task_id: Annotated[UrlId, Path()], pool: DatabasePool, cache: Cache
 ) -> ModerationResult:
-    async with pool.acquire(timeout=5) as connection:
-        result = await ModerationTasksRepository(connection).get_result(task_id)
+    result = await PredictionResultsRepository(pool, cache).get_task(task_id)
 
     if result is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Moderation task not found")
     return result
+
+
+@router.post(
+    "/close",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        404: {"description": "Объявление не найдено"},
+        503: {"description": "Кэш недоступен"},
+    },
+)
+async def close_advertisement(
+    item_id: Annotated[UrlId, Query()], pool: DatabasePool, cache: Cache
+) -> None:
+    try:
+        closed = await PredictionResultsRepository(pool, cache).close_advertisement(item_id)
+    except RedisError as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Prediction cache unavailable") from exc
+    if not closed:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Advertisement not found")

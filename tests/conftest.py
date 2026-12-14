@@ -1,4 +1,6 @@
 import os
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -11,7 +13,7 @@ from models.moderation import ModerationEvent
 from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation_tasks import ModerationTasksRepository
 from repositories.users import UsersRepository
-from services import audit
+from services import audit, moderation
 
 
 @pytest.fixture
@@ -37,10 +39,18 @@ def payload():
 @pytest_asyncio.fixture
 async def database_client(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", os.getenv("TEST_DATABASE_URL", DEFAULT_DATABASE_URL))
+    prefix = f"test-moderation:{uuid4()}"
+    monkeypatch.setenv("REDIS_CACHE_PREFIX", prefix)
+    monkeypatch.setenv("REDIS_URL", os.getenv("TEST_REDIS_URL", "redis://localhost:6379/0"))
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app, raise_app_exceptions=False)
-        async with AsyncClient(transport=transport, base_url="http://test") as test_client:
-            yield test_client
+        try:
+            async with AsyncClient(transport=transport, base_url="http://test") as test_client:
+                yield test_client
+        finally:
+            redis = app.state.prediction_cache.client
+            async for key in redis.scan_iter(match=f"{prefix}:*"):
+                await redis.delete(key)
 
 
 @pytest_asyncio.fixture
@@ -119,3 +129,15 @@ async def task_factory(connection, stored_advertisement):
 @pytest.fixture(autouse=True)
 def audit_log_path(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, "AUDIT_PATH", tmp_path / "predictions.jsonl")
+
+
+@pytest.fixture
+def cache(database_client):
+    return app.state.prediction_cache
+
+
+@pytest.fixture(autouse=True)
+def model_sleep(monkeypatch):
+    sleeper = AsyncMock()
+    monkeypatch.setattr(moderation, "sleep", sleeper)
+    return sleeper
