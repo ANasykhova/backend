@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import os
+from prometheus_client import start_http_server
+from observability import metrics
 
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
@@ -55,10 +58,26 @@ async def run_relay(pool: Pool, stop: asyncio.Event) -> None:
         await wait_or_stop(stop, 1)
 
 
+async def sample_backlog(pool, stop):
+    while not stop.is_set():
+        try:
+            async with pool.acquire(timeout=2) as conn:
+                row = await conn.fetchrow(
+                    """SELECT count(*) AS n, coalesce(extract(epoch FROM now()-min(created_at)),0) AS age
+                       FROM outbox WHERE published_at IS NULL"""
+                )
+            metrics.outbox_size.set(row["n"])
+            metrics.outbox_age.set(float(row["age"]))
+        except (OSError, TimeoutError, PostgresError, InterfaceError):
+            logger.exception("Could not sample outbox backlog")
+        await wait_or_stop(stop, 2)
+
+
 async def main() -> None:
+    start_http_server(int(os.getenv("RELAY_METRICS_PORT", "8002")))
     stop = shutdown_event()
     async with create_database_pool() as pool:
-        await run_relay(pool, stop)
+        await asyncio.gather(run_relay(pool, stop), sample_backlog(pool, stop))
 
 
 if __name__ == "__main__":

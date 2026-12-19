@@ -3,7 +3,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import asyncpg
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+
+from observability.metrics import pool_waiters
 
 from db.prediction_cache import PredictionCache
 
@@ -16,7 +18,8 @@ def database_url() -> str:
 
 def create_database_pool() -> asyncpg.Pool:
     return asyncpg.create_pool(
-        database_url(), min_size=0, timeout=5, command_timeout=10,
+        database_url(), min_size=0, max_size=int(os.getenv("DB_POOL_MAX_SIZE", "10")),
+        timeout=5, command_timeout=10,
     )
 
 
@@ -38,3 +41,16 @@ def get_database_pool(request: Request) -> asyncpg.Pool:
 
 def get_prediction_cache(request: Request) -> PredictionCache:
     return request.app.state.prediction_cache
+
+
+@asynccontextmanager
+async def acquire_api(pool):
+    try:
+        with pool_waiters.track_inprogress():
+            connection = await pool.acquire(timeout=float(os.getenv("DB_POOL_TIMEOUT_S", "0.5")))
+    except (TimeoutError, OSError, asyncpg.PostgresConnectionError) as exc:
+        raise HTTPException(503, "PostgreSQL connection unavailable") from exc
+    try:
+        yield connection
+    finally:
+        await pool.release(connection)

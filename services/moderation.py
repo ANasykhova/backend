@@ -1,11 +1,24 @@
+import os
 from asyncio import sleep
-from random import uniform
+from random import random, uniform
 
 from models.advertisement import AdvertisementRequest
 
 
+class ModelError(Exception):
+    pass
+
+
+def model_timeout() -> float:
+    return float(os.getenv("MODEL_TIMEOUT_S", "3"))
+
+
 async def prediction_delay() -> None:
-    await sleep(uniform(0.1, 6))
+    low = float(os.getenv("MODEL_DELAY_MIN_S", "0.1"))
+    high = float(os.getenv("MODEL_DELAY_MAX_S", "6"))
+    await sleep(uniform(low, high))
+    if random() < float(os.getenv("MODEL_FAILURE_RATE", "0")):
+        raise ModelError("Injected model failure")
 
 
 class ModerationService:

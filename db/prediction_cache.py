@@ -4,6 +4,9 @@ import os
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from observability.metrics import cache_requests
 
 from models.moderation import ModerationResult
 
@@ -22,8 +25,9 @@ class PredictionCache:
         client = Redis.from_url(
             os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             decode_responses=True,
-            socket_connect_timeout=1,
-            socket_timeout=1,
+            retry=Retry(NoBackoff(), 0),
+            socket_connect_timeout=.15,
+            socket_timeout=.15,
         )
         return cls(client, os.getenv("REDIS_CACHE_PREFIX", "moderation:v1"))
 
@@ -32,8 +36,11 @@ class PredictionCache:
 
     async def get(self, kind: str, identifier: int) -> str | None:
         try:
-            return await self.client.get(self.key(kind, identifier))
+            value = await self.client.get(self.key(kind, identifier))
+            cache_requests.labels("miss" if value is None else "hit").inc()
+            return value
         except RedisError:
+            cache_requests.labels("error").inc()
             logger.warning("Could not read prediction cache", exc_info=True)
             return None
 
@@ -41,6 +48,7 @@ class PredictionCache:
         try:
             await self.client.set(self.key(kind, identifier), value, ex=RESULT_TTL_SECONDS)
         except RedisError:
+            cache_requests.labels("error").inc()
             logger.warning("Could not write prediction cache", exc_info=True)
 
     async def get_simple(self, item_id: int) -> bool | None:

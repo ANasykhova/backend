@@ -1,3 +1,4 @@
+from db.pool import acquire_api
 from asyncpg import Pool
 
 from db.prediction_cache import PredictionCache
@@ -14,7 +15,7 @@ class PredictionResultsRepository:
         if cached is not None:
             return cached
 
-        async with self.pool.acquire(timeout=5) as conn, conn.transaction():
+        async with acquire_api(self.pool) as conn, conn.transaction():
             result = await conn.fetchval(
                 """
                 SELECT p.is_approved
@@ -29,7 +30,7 @@ class PredictionResultsRepository:
             return result
 
     async def save_simple(self, item_id: int, result: bool) -> bool:
-        async with self.pool.acquire(timeout=5) as conn, conn.transaction():
+        async with acquire_api(self.pool) as conn, conn.transaction():
             active = await conn.fetchval(
                 "SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR NO KEY UPDATE",
                 item_id,
@@ -50,7 +51,7 @@ class PredictionResultsRepository:
         if cached is not None:
             return cached
 
-        async with self.pool.acquire(timeout=5) as conn, conn.transaction():
+        async with acquire_api(self.pool) as conn, conn.transaction():
             row = await conn.fetchrow(
                 """
                 SELECT id AS task_id, status, is_violation, error_message
@@ -65,7 +66,7 @@ class PredictionResultsRepository:
             return result
 
     async def close_advertisement(self, item_id: int) -> bool:
-        async with self.pool.acquire(timeout=5) as conn, conn.transaction():
+        async with acquire_api(self.pool) as conn, conn.transaction():
             existing = await conn.fetchval(
                 "UPDATE advertisements SET is_closed = true WHERE id = $1 RETURNING id",
                 item_id,

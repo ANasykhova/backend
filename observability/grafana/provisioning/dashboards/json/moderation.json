@@ -1,0 +1,277 @@
+{
+  "uid": "moderation",
+  "title": "Moderation service",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "HTTP requests / s",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "sum by(path)(rate(http_requests_total{job=\"api\"}[1m]))",
+          "legendFormat": "{{path}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "HTTP 5xx fraction",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "(sum(rate(http_requests_total{job=\"api\",status=~\"5..\"}[1m])) or vector(0))/sum(rate(http_requests_total{job=\"api\"}[1m]))",
+          "legendFormat": "5xx",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "HTTP latency (seconds)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.5, sum by (le, path) (rate(http_request_duration_seconds_bucket{job=\"api\"}[1m])))",
+          "legendFormat": "p50 {{path}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, path) (rate(http_request_duration_seconds_bucket{job=\"api\"}[1m])))",
+          "legendFormat": "p95 {{path}}",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le, path) (rate(http_request_duration_seconds_bucket{job=\"api\"}[1m])))",
+          "legendFormat": "p99 {{path}}",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Concurrency",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 7,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "sum(http_in_flight_requests{job=\"api\"})",
+          "legendFormat": "HTTP in flight",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(db_pool_waiters{job=\"api\"})",
+          "legendFormat": "waiting for pool",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Model latency and errors",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(model_prediction_duration_seconds_bucket{job=\"api\"}[1m])))",
+          "legendFormat": "p99 seconds",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by(result)(rate(model_predictions_total{job=\"api\",result=~\"timeout|error\"}[1m])) / scalar(sum(rate(model_predictions_total{job=\"api\"}[1m])))",
+          "legendFormat": "{{result}} fraction",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Cache hit ratio",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 14,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(cache_requests_total{job=\"api\",result=\"hit\"}[1m])) / sum(rate(cache_requests_total{job=\"api\"}[1m]))",
+          "legendFormat": "hits / lookups",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Worker messages / s",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "sum by(status)(rate(moderation_messages_total{job=\"worker\"}[1m]))",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(moderation_retries_total{job=\"worker\"}[1m]))",
+          "legendFormat": "retries",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(moderation_dlq_total{job=\"worker\"}[1m]))",
+          "legendFormat": "DLQ",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Queue and task age",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(moderation_task_e2e_seconds_bucket{job=\"worker\"}[1m])))",
+          "legendFormat": "task p99 seconds",
+          "refId": "A"
+        },
+        {
+          "expr": "outbox_unpublished{job=\"relay\"}",
+          "legendFormat": "unpublished",
+          "refId": "B"
+        },
+        {
+          "expr": "outbox_oldest_unpublished_age_seconds{job=\"relay\"}",
+          "legendFormat": "oldest seconds",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Availability SLI and budget (30 days)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "(1 - ((sum(increase(http_requests_total{job=\"api\",method=\"POST\",path=\"/simple_predict\",status=~\"5..\"}[30d])) or vector(0)) / sum(increase(http_requests_total{job=\"api\",method=\"POST\",path=\"/simple_predict\"}[30d]))))",
+          "legendFormat": "availability",
+          "refId": "A"
+        },
+        {
+          "expr": "1 - (1 - (1 - ((sum(increase(http_requests_total{job=\"api\",method=\"POST\",path=\"/simple_predict\",status=~\"5..\"}[30d])) or vector(0)) / sum(increase(http_requests_total{job=\"api\",method=\"POST\",path=\"/simple_predict\"}[30d]))))) / 0.005",
+          "legendFormat": "remaining budget fraction",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "API CPU (cores)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "h": 7,
+        "w": 12
+      },
+      "targets": [
+        {
+          "expr": "rate(process_cpu_seconds_total{job=\"api\"}[1m])",
+          "legendFormat": "CPU",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

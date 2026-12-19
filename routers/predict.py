@@ -1,17 +1,19 @@
+import asyncio
 import logging
+from observability import metrics
 from typing import Annotated
 
 from asyncpg import Pool
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 
-from db.pool import get_database_pool, get_prediction_cache
+from db.pool import acquire_api, get_database_pool, get_prediction_cache
 from db.prediction_cache import PredictionCache
 from models.advertisement import AdvertisementRequest
 from models.moderation import UrlId
 from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation import PredictionResultsRepository
 from services.audit import write_prediction
-from services.moderation import ModerationService, prediction_delay
+from services.moderation import ModerationService, prediction_delay, model_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +26,17 @@ def get_moderation_service() -> ModerationService:
 
 async def run_prediction(ad: AdvertisementRequest, service: ModerationService) -> bool:
     try:
-        await prediction_delay()
-        return service.predict(ad)
+        with metrics.model_time.time():
+            async with asyncio.timeout(model_timeout()):
+                await prediction_delay()
+                approved = service.predict(ad)
+        metrics.predictions.labels("ok" if approved else "violation").inc()
+        return approved
+    except TimeoutError as exc:
+        metrics.predictions.labels("timeout").inc()
+        raise HTTPException(503, "Model timed out; use /async_predict") from exc
     except Exception as exc:
+        metrics.predictions.labels("error").inc()
         logger.exception("Prediction failed for item_id=%s", ad.item_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -39,6 +49,7 @@ async def run_prediction(ad: AdvertisementRequest, service: ModerationService) -
     response_model=bool,
     responses={
         400: {"description": "Невалидные входные данные"},
+        503: {"description": "Ресурс временно недоступен"},
         500: {"description": "Ошибка при выполнении предсказания"},
     },
 )
@@ -58,6 +69,7 @@ async def predict(
     responses={
         400: {"description": "Невалидный идентификатор объявления"},
         404: {"description": "Объявление не найдено"},
+        503: {"description": "Ресурс временно недоступен"},
         500: {"description": "Ошибка при выполнении предсказания"},
     },
 )
@@ -72,7 +84,7 @@ async def simple_predict(
     try:
         result = await results.get_simple(item_id)
         if result is None:
-            async with pool.acquire(timeout=5) as connection:
+            async with acquire_api(pool) as connection:
                 ad = await AdvertisementsRepository(connection).get_for_prediction(item_id)
             if ad is not None:
                 predicted = await run_prediction(ad, service)

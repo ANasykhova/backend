@@ -186,17 +186,7 @@ async def test_worker_in_flight_cannot_leave_result_after_close(
         close = asyncio.create_task(
             database_client.post("/close", params={"item_id": event.item_id})
         )
-        async with asyncio.timeout(5):
-            while not await connection.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM pg_stat_activity
-                    WHERE datname = current_database() AND wait_event_type = 'Lock'
-                      AND query LIKE 'DELETE FROM moderation_results%RETURNING id'
-                )
-                """
-            ):
-                await asyncio.sleep(0.01)
+        response = await asyncio.wait_for(asyncio.shield(close), timeout=2)
     finally:
         release.set()
         await worker

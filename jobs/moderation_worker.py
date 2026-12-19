@@ -7,7 +7,7 @@ import random
 from asyncio import sleep
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord
 from aiokafka.errors import KafkaError
@@ -15,6 +15,8 @@ from asyncpg import InterfaceError, Pool, PostgresError
 from pydantic import TypeAdapter, ValidationError
 from redis.exceptions import RedisError
 
+from prometheus_client import start_http_server
+from observability import metrics
 from db.pool import create_database_pool
 from db.prediction_cache import PredictionCache
 from jobs.runtime import shutdown_event, wait_or_stop
@@ -22,7 +24,7 @@ from messaging import DLQ_TOPIC, REQUESTS_TOPIC, WORKER_GROUP, bootstrap_servers
 from models.moderation import ModerationEvent, PositiveId
 from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation_tasks import ModerationTasksRepository
-from services.moderation import ModerationService, prediction_delay
+from services.moderation import ModerationService, prediction_delay, model_timeout, ModelError
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
@@ -52,49 +54,74 @@ def backoff_delay(attempt: int) -> float:
 
 
 async def process_event(pool: Pool, event: ModerationEvent, cache: PredictionCache) -> None:
+    owner = uuid4()
+    reserved = False
     try:
-        async with pool.acquire(timeout=5) as connection, connection.transaction():
-            tasks = ModerationTasksRepository(connection)
-            if not await tasks.claim_event(event.event_id):
-                logger.info("Skipping duplicate event %s", event.event_id)
-                return
-
-            task = await tasks.lock_task(event.task_id)
-            if task is None:
-                if await connection.fetchval(
-                    "SELECT is_closed FROM advertisements WHERE id = $1", event.item_id
+        while not reserved:
+            async with pool.acquire(timeout=5) as conn, conn.transaction():
+                tasks = ModerationTasksRepository(conn)
+                task = await tasks.lock_task(event.task_id)
+                if task is None:
+                    if await conn.fetchval("SELECT is_closed FROM advertisements WHERE id=$1", event.item_id):
+                        return
+                    raise PermanentModerationError("Moderation task not found")
+                if task["status"] != "pending" or await conn.fetchval(
+                    "SELECT 1 FROM processed_events WHERE event_id=$1", event.event_id
                 ):
-                    logger.info("Skipping event for closed advertisement %s", event.item_id)
+                    metrics.messages.labels("duplicate").inc()
+                    logger.info("Skipping duplicate event %s", event.event_id)
                     return
-                raise PermanentModerationError("Moderation task not found")
-            if task["status"] != "pending":
-                logger.info("Skipping finished task %s", event.task_id)
-                return
-            if task["item_id"] is None:
-                raise PermanentModerationError("Advertisement not found")
-            if task["item_id"] != event.item_id:
-                raise PermanentModerationError("Event item_id does not match moderation task")
+                if task["item_id"] is None:
+                    raise PermanentModerationError("Advertisement not found")
+                if task["item_id"] != event.item_id:
+                    raise PermanentModerationError("Event item_id does not match moderation task")
+                advertisement = await AdvertisementsRepository(conn).get_for_prediction(event.item_id)
+                if advertisement is None:
+                    raise PermanentModerationError("Advertisement not found")
+                reserved = await conn.fetchval(
+                    """UPDATE moderation_results SET model_owner=$2,
+                       model_lease_until=clock_timestamp()+$3::float8 * interval '1 second'
+                       WHERE id=$1 AND (model_lease_until IS NULL OR model_lease_until<=clock_timestamp())
+                       RETURNING true""", event.task_id, owner, model_timeout()+30,
+                )
+            if not reserved:
+                await asyncio.sleep(.2)
 
-            advertisement = await AdvertisementsRepository(connection).get_for_prediction(
-                event.item_id
-            )
-            if advertisement is None:
-                raise PermanentModerationError("Advertisement not found")
-
-            try:
+        try:
+            async with asyncio.timeout(model_timeout()):
                 await prediction_delay()
                 approved = await asyncio.to_thread(ModerationService.evaluate, advertisement)
-            except TimeoutError as exc:
-                raise TemporaryModerationError("Prediction timed out") from exc
-            except (TemporaryModerationError, PermanentModerationError):
-                raise
-            except Exception as exc:
-                logger.exception("Prediction failed for task_id=%s", event.task_id)
-                raise PermanentModerationError("Prediction failed") from exc
+        except (TimeoutError, ModelError) as exc:
+            raise TemporaryModerationError(str(exc) or "Prediction timed out") from exc
+        except (TemporaryModerationError, PermanentModerationError):
+            raise
+        except Exception as exc:
+            raise PermanentModerationError("Prediction failed") from exc
 
+        async with pool.acquire(timeout=5) as conn, conn.transaction():
+            tasks = ModerationTasksRepository(conn)
+            current = await conn.fetchval(
+                "SELECT model_owner FROM moderation_results WHERE id=$1 AND status='pending' FOR UPDATE",
+                event.task_id,
+            )
+            if current != owner or not await tasks.claim_event(event.event_id):
+                return
             await tasks.complete(event.task_id, is_violation=not approved, cache=cache)
+        metrics.messages.labels("completed").inc()
+        metrics.e2e.observe((datetime.now(UTC) - event.created_at).total_seconds())
+        logger.info("Completed task %s", event.task_id)
     except STORAGE_ERRORS as exc:
         raise TemporaryModerationError("Moderation database operation failed") from exc
+    finally:
+        if reserved:
+            try:
+                async with pool.acquire(timeout=5) as conn:
+                    await conn.execute(
+                        "UPDATE moderation_results SET model_owner=NULL,model_lease_until=NULL WHERE id=$1 AND model_owner=$2",
+                        event.task_id, owner,
+                    )
+            except STORAGE_ERRORS:
+                logger.warning("Model lease will expire for task %s", event.task_id)
 
 
 async def handle_with_retry(pool: Pool, event: ModerationEvent, cache: PredictionCache) -> ModerationFailure | None:
@@ -108,6 +135,7 @@ async def handle_with_retry(pool: Pool, event: ModerationEvent, cache: Predictio
             if attempt == MAX_ATTEMPTS:
                 return ModerationFailure(exc, attempt)
             logger.warning("Retrying task %s after attempt %s: %s", event.task_id, attempt, exc)
+            metrics.retries.inc()
             await sleep(backoff_delay(attempt - 1))
 
 
@@ -163,6 +191,7 @@ async def publish_failure(
     async with pool.acquire(timeout=5) as connection, connection.transaction():
         tasks = ModerationTasksRepository(connection)
         if not await tasks.claim_event(event_id):
+            metrics.messages.labels("duplicate").inc()
             logger.info("Skipping duplicate failed event %s", event_id)
             return
         if task_id is not None:
@@ -170,6 +199,10 @@ async def publish_failure(
         await producer.send_and_wait(
             DLQ_TOPIC, key=record.key, value=dlq_body(record, failure)
         )
+    metrics.messages.labels("failed").inc()
+    metrics.dlq.inc()
+    if event is not None:
+        metrics.e2e.observe((datetime.now(UTC) - event.created_at).total_seconds())
     logger.warning("Sent task %s to DLQ after %s attempts", task_id, failure.attempts)
 
 
@@ -240,6 +273,7 @@ async def run_worker(pool: Pool, stop: asyncio.Event, cache: PredictionCache) ->
 
 
 async def main() -> None:
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     stop = shutdown_event()
     cache = PredictionCache.from_env()
     try:

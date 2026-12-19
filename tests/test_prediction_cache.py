@@ -20,7 +20,8 @@ def repository():
     conn = Mock(fetchrow=AsyncMock(), fetchval=AsyncMock())
     conn.transaction.side_effect = scope
     pool = Mock()
-    pool.acquire.side_effect = lambda **kwargs: scope(conn)
+    pool.acquire = AsyncMock(return_value=conn)
+    pool.release = AsyncMock()
     cache = Mock(
         get_task=AsyncMock(return_value=None),
         get_simple=AsyncMock(return_value=None),

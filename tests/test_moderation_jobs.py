@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
+from prometheus_client import REGISTRY
 from aiokafka import ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaConnectionError
 
@@ -137,11 +138,15 @@ async def test_worker_retry_and_dlq(
     pool, connection, task_factory, producer, kafka_record, monkeypatch, cache, backoff_sleep,
     outcomes, status, attempts,
 ):
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dead_letters = REGISTRY.get_sample_value("moderation_dlq_total")
     evaluate = Mock(side_effect=outcomes)
     monkeypatch.setattr(ModerationService, "evaluate", evaluate)
     event = await task_factory()
     record = kafka_record(event)
     assert await moderation_worker.handle_record(pool, producer, record, asyncio.Event(), cache)
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == attempts - 1
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dead_letters == int(status == "failed")
     assert evaluate.call_count == attempts
     assert backoff_sleep.await_count == attempts - 1
     result = await PredictionResultsRepository(pool, cache).get_task(event.task_id)

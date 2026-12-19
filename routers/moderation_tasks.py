@@ -4,7 +4,7 @@ from asyncpg import Pool
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from redis.exceptions import RedisError
 
-from db.pool import get_database_pool, get_prediction_cache
+from db.pool import acquire_api, get_database_pool, get_prediction_cache
 from db.prediction_cache import PredictionCache
 from models.moderation import AsyncPredictionRequest, ModerationResult, TaskCreated, UrlId
 from repositories.moderation import PredictionResultsRepository
@@ -21,7 +21,7 @@ Cache = Annotated[PredictionCache, Depends(get_prediction_cache)]
     responses={404: {"description": "Объявление не найдено"}},
 )
 async def async_predict(data: AsyncPredictionRequest, pool: DatabasePool) -> TaskCreated:
-    async with pool.acquire(timeout=5) as connection:
+    async with acquire_api(pool) as connection:
         task_id = await ModerationTasksRepository(connection).enqueue(data.item_id)
 
     if task_id is None:
