@@ -3,6 +3,7 @@ import logging
 import os
 from prometheus_client import start_http_server
 from observability import metrics
+from observability.tracing import HEADER, bind_trace, configure_logging
 
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
@@ -12,14 +13,14 @@ from db.pool import create_database_pool
 from jobs.runtime import shutdown_event, wait_or_stop
 from messaging import create_producer
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("jobs.outbox_relay")
 
 
 async def publish_batch(pool: Pool, producer: AIOKafkaProducer, limit: int = 30) -> int:
     async with pool.acquire(timeout=5) as connection, connection.transaction():
         events = await connection.fetch(
             """
-            SELECT event.id, event.topic, event.key, event.payload
+            SELECT event.id, event.trace_id, event.event_id, event.topic, event.key, event.payload
             FROM outbox AS event
             WHERE event.published_at IS NULL
               AND NOT EXISTS (
@@ -34,12 +35,15 @@ async def publish_batch(pool: Pool, producer: AIOKafkaProducer, limit: int = 30)
             limit,
         )
         for event in events:
-            await producer.send_and_wait(
-                event["topic"], key=event["key"].encode(), value=event["payload"].encode()
-            )
-            await connection.execute(
-                "UPDATE outbox SET published_at = now() WHERE id = $1", event["id"]
-            )
+            with bind_trace(event["trace_id"] or str(event["event_id"])) as current:
+                await producer.send_and_wait(
+                    event["topic"], key=event["key"].encode(), value=event["payload"].encode(),
+                    headers=[(HEADER, current.encode())],
+                )
+                await connection.execute(
+                    "UPDATE outbox SET published_at = now() WHERE id = $1", event["id"]
+                )
+                logger.info("Kafka confirmed outbox event %s", event["event_id"])
     return len(events)
 
 
@@ -81,5 +85,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

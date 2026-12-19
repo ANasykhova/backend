@@ -5,6 +5,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from observability.tracing import TraceRequests, configure_logging
 from observability.http import RequestMetrics, router as health_router
 from db.pool import database_lifespan
 from routers.moderation_tasks import router as moderation_tasks_router
@@ -36,8 +37,10 @@ class ModerationAPI(FastAPI):
         return schema
 
 
+configure_logging()
 app = ModerationAPI(title="Ad moderation service", lifespan=database_lifespan)
 app.add_middleware(RequestMetrics)
+app.add_middleware(TraceRequests)
 app.include_router(health_router)
 app.include_router(predict_router)
 app.include_router(moderation_tasks_router)

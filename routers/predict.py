@@ -12,6 +12,7 @@ from models.advertisement import AdvertisementRequest
 from models.moderation import UrlId
 from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation import PredictionResultsRepository
+from services.model_gate import ModelGate, get_model_gate
 from services.audit import write_prediction
 from services.moderation import ModerationService, prediction_delay, model_timeout
 
@@ -56,9 +57,11 @@ async def run_prediction(ad: AdvertisementRequest, service: ModerationService) -
 async def predict(
     ad: AdvertisementRequest,
     background_tasks: BackgroundTasks,
+    gate: Annotated[ModelGate, Depends(get_model_gate)],
     service: ModerationService = Depends(get_moderation_service),
 ) -> bool:
-    result = await run_prediction(ad, service)
+    async with gate.slot():
+        result = await run_prediction(ad, service)
     background_tasks.add_task(write_prediction, ad.item_id, result, "/predict")
     return result
 
@@ -78,6 +81,7 @@ async def simple_predict(
     background_tasks: BackgroundTasks,
     pool: Annotated[Pool, Depends(get_database_pool)],
     cache: Annotated[PredictionCache, Depends(get_prediction_cache)],
+    gate: Annotated[ModelGate, Depends(get_model_gate)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     results = PredictionResultsRepository(pool, cache)
@@ -87,7 +91,8 @@ async def simple_predict(
             async with acquire_api(pool) as connection:
                 ad = await AdvertisementsRepository(connection).get_for_prediction(item_id)
             if ad is not None:
-                predicted = await run_prediction(ad, service)
+                async with gate.slot():
+                    predicted = await run_prediction(ad, service)
                 if await results.save_simple(item_id, predicted):
                     result = await results.get_simple(item_id)
     except HTTPException:

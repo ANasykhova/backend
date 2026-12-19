@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Request
 from observability.metrics import pool_waiters
 
 from db.prediction_cache import PredictionCache
+from services.model_gate import ModelGate
 
 DEFAULT_DATABASE_URL = "postgresql://postgres:postgres@localhost:5435/hw"
 
@@ -25,6 +26,7 @@ def create_database_pool() -> asyncpg.Pool:
 
 @asynccontextmanager
 async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
+    app.state.model_gate = ModelGate.from_env()
     cache = PredictionCache.from_env()
     try:
         async with create_database_pool() as pool:

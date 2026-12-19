@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated
 
 from asyncpg import Pool
@@ -26,6 +27,7 @@ async def async_predict(data: AsyncPredictionRequest, pool: DatabasePool) -> Tas
 
     if task_id is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Advertisement not found")
+    logging.getLogger(__name__).info("Queued task %s", task_id)
     return TaskCreated(task_id=task_id)
 
 

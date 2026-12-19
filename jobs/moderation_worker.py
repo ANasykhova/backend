@@ -17,6 +17,7 @@ from redis.exceptions import RedisError
 
 from prometheus_client import start_http_server
 from observability import metrics
+from observability.tracing import HEADER, bind_trace, configure_logging, trace_id
 from db.pool import create_database_pool
 from db.prediction_cache import PredictionCache
 from jobs.runtime import shutdown_event, wait_or_stop
@@ -26,7 +27,7 @@ from repositories.advertisements import AdvertisementsRepository
 from repositories.moderation_tasks import ModerationTasksRepository
 from services.moderation import ModerationService, prediction_delay, model_timeout, ModelError
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("jobs.moderation_worker")
 MAX_ATTEMPTS = 3
 BACKOFF_BASE = 0.5
 BACKOFF_MAX = 8.0
@@ -197,7 +198,8 @@ async def publish_failure(
         if task_id is not None:
             await tasks.fail(task_id, str(failure.error), item_id=item_id, cache=cache)
         await producer.send_and_wait(
-            DLQ_TOPIC, key=record.key, value=dlq_body(record, failure)
+            DLQ_TOPIC, key=record.key, value=dlq_body(record, failure),
+            headers=[(HEADER, trace_id.get().encode())],
         )
     metrics.messages.labels("failed").inc()
     metrics.dlq.inc()
@@ -207,6 +209,16 @@ async def publish_failure(
 
 
 async def handle_record(
+    pool: Pool, producer: AIOKafkaProducer, record: ConsumerRecord, stop: asyncio.Event,
+    cache: PredictionCache,
+) -> bool:
+    incoming = next((value for key, value in (record.headers or ())
+                     if key.lower() == HEADER.lower()), None)
+    with bind_trace(incoming):
+        return await process_record(pool, producer, record, stop, cache)
+
+
+async def process_record(
     pool: Pool, producer: AIOKafkaProducer, record: ConsumerRecord, stop: asyncio.Event,
     cache: PredictionCache,
 ) -> bool:
@@ -289,5 +301,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

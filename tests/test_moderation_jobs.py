@@ -89,7 +89,7 @@ async def test_relay_concurrency_keeps_order_per_key(pool, task_factory, produce
     release = asyncio.Event()
     sent = []
 
-    async def send(topic, *, key, value):
+    async def send(topic, *, key, value, headers):
         sent.append(json.loads(value)["task_id"])
         sending.set()
         await release.wait()

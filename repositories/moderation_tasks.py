@@ -3,6 +3,7 @@ from uuid import UUID, uuid4
 from asyncpg import Connection, Record
 
 from db.prediction_cache import PredictionCache
+from observability.tracing import trace_id
 from messaging import REQUESTS_TOPIC
 from models.moderation import ModerationEvent
 
@@ -34,11 +35,11 @@ class ModerationTasksRepository:
     async def insert_event(self, event: ModerationEvent) -> None:
         await self.connection.execute(
             """
-            INSERT INTO outbox (event_id, topic, key, payload, created_at)
-            VALUES ($1, $2, $3, $4, $5)
+            INSERT INTO outbox (event_id, topic, key, payload, created_at, trace_id)
+            VALUES ($1, $2, $3, $4, $5, $6)
             """,
             event.event_id, REQUESTS_TOPIC, str(event.item_id),
-            event.model_dump_json(), event.created_at,
+            event.model_dump_json(), event.created_at, trace_id.get() or str(event.event_id),
         )
 
     async def claim_event(self, event_id: UUID) -> bool:

@@ -15,3 +15,5 @@ e2e = Histogram("moderation_task_e2e_seconds", "Task time to terminal state", bu
 outbox_size = Gauge("outbox_unpublished", "Unpublished outbox events")
 outbox_age = Gauge("outbox_oldest_unpublished_age_seconds", "Oldest unpublished event age")
 pool_waiters = Gauge("db_pool_waiters", "Requests acquiring a PostgreSQL connection")
+model_in_flight = Gauge("model_in_flight", "Active synchronous model calls")
+model_rejected = Counter("model_rejected_total", "Synchronous calls rejected before inference")

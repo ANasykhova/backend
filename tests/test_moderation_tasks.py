@@ -131,6 +131,7 @@ async def test_simple_predict_openapi_and_audit(database_client, stored_advertis
     assert response.status_code == 200
     entry, = map(json.loads, path.read_text().splitlines())
     assert entry.pop("timestamp")
+    assert entry.pop("trace_id") == response.headers["X-Request-ID"]
     assert entry == {"item_id": item_id, "result": response.json(), "endpoint": "/simple_predict"}
 
 
